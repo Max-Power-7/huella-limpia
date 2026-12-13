@@ -1,0 +1,452 @@
+desc:Huella Limpia - Reducción de ruido
+author:Jean Paul Luna Flores
+version:0.1.0
+tags:restoration noise reduction denoise spectral
+options:gmem=JPL_HL_v1
+options:no_meter
+in_pin:Izquierda
+in_pin:Derecha
+out_pin:Izquierda
+out_pin:Derecha
+slider1:75<0,100,1>-Reducción de ruido (%)
+slider2:16<0,48,1>-Reducir en (dB)
+slider3:6<-6,18,1>-Sensibilidad (dB)
+slider4:10<1,24,1>-Transición (dB)
+slider5:65<0,250,1>-Suavizado (ms)
+slider6:0<0,2,1{Procesado,Solo ruido,Original}>-Escucha
+slider7:0<0,16000000,1>-Transferencia de perfil
+slider8:100<0,100,1>-Curva 25 Hz (%)
+slider9:100<0,100,1>-Curva 65 Hz (%)
+slider10:100<0,100,1>-Curva 169 Hz (%)
+slider11:100<0,100,1>-Curva 439 Hz (%)
+slider12:100<0,100,1>-Curva 1.14 kHz (%)
+slider13:100<0,100,1>-Curva 2.96 kHz (%)
+slider14:100<0,100,1>-Curva 7.7 kHz (%)
+slider15:100<0,100,1>-Curva 20 kHz (%)
+
+@init
+// 1. Cada bloque ocupa hasta 2048 posiciones. Las FFT no cruzan páginas de memoria.
+n = 2048;
+half = n/2;
+hop = n/4;
+bins = half+1;
+win = 0;
+left = n;
+right = 2*n;
+out_l = 3*n;
+out_r = 4*n;
+fl = 5*n;
+fr = 6*n;
+power = 7*n;
+average = 8*n;
+mask = 9*n;
+filtered = 10*n;
+learning = 11*n;
+curve_pos = 12*n;
+profile = 13*n;
+ext_nodenorm = 1;
+ext_tail_size = 2*n;
+memset(0, 0, profile);
+pos = tick = filled = frames = 0;
+mix_dry = slider6 != 0;
+mix_wet = slider6 == 2 ? 0 : slider6 == 1 ? -1 : 1;
+fade = 1-exp(-1000/(srate*2));
+i = 0;
+loop(n,
+  win[i] = 0.5 - 0.5*cos(2*$pi*i/n);
+  i += 1;
+);
+i = 0;
+loop(bins,
+  curve_pos[i] = min(7, 7*log(max(1,i*srate/(25*n)))/log(800));
+  i += 1;
+);
+
+// Convierte la potencia de ambos canales en una sola referencia para preservar el panorama.
+function bin_power(k) local(j) (
+  k == 0 || k == half ? (
+    j = k == half;
+    (sqr(fl[j]) + sqr(fr[j]))*0.5;
+  ) : (
+    j = 2*k;
+    (sqr(fl[j]) + sqr(fl[j+1]) + sqr(fr[j]) + sqr(fr[j+1]))*0.5;
+  );
+);
+
+// Aplica el mismo factor a ambas fases; DC y Nyquist comparten el primer par.
+function scale_bin(k, gain) local(j) (
+  k == 0 || k == half ? (
+    j = k == half;
+    fl[j] *= gain;
+    fr[j] *= gain;
+  ) : (
+    j = 2*k;
+    fl[j] *= gain;
+    fl[j+1] *= gain;
+    fr[j] *= gain;
+    fr[j+1] *= gain;
+  );
+);
+
+// Conserva la huella anterior si se cancela o no hubo suficiente señal.
+function finish_capture() local(k) (
+  frames > 0 && n+(frames-1)*hop >= 0.24*srate ? (
+    k = 0;
+    loop(bins,
+      profile[k] = learning[k]/frames;
+      k += 1;
+    );
+    profile_rate = srate;
+    duration = (n+(frames-1)*hop)/srate;
+    revision += 1;
+    rejected = 0;
+  ) : rejected = 1;
+  capturing = frames = 0;
+);
+
+// Calcula la máscara con apertura rápida para consonantes y cierre gradual para evitar burbujeo.
+function reduce_frame() local(k ratio t idx mix amount g dbmax alpha weight) (
+  alpha = slider5 > 0 ? exp(-hop*1000/(srate*slider5)) : 0;
+  dbmax = -log(10)*slider1*slider2/2000;
+  k = 0;
+  loop(bins,
+    average[k] += (power[k]-average[k])*(1-alpha);
+    ratio = max(average[k],power[k]*0.55)/(profile[k]+10^(-20));
+    t = min(1,max(0,0.5+(slider3-10*log10(max(10^(-20),ratio)))/slider4));
+    mask[k] = t*t*(3-2*t);
+    k += 1;
+  );
+
+  k = 0;
+  loop(bins,
+    idx = min(6,floor(curve_pos[k]));
+    mix = curve_pos[k]-idx;
+    weight = (slider(8+idx)*(1-mix)+slider(9+idx)*mix)*0.01;
+    amount = 0.25*(mask[max(0,k-1)]+2*mask[k]+mask[min(half,k+1)]);
+    g = exp(dbmax*weight*amount);
+    filtered[k] = power[k]*g*g;
+    scale_bin(k,g);
+    k += 1;
+  );
+);
+
+// Procesa ventanas solapadas; la primera y la última también aportan al audio de los bordes.
+function process_frame() local(k j energy) (
+  // 1. El cursor apunta a la muestra más antigua del anillo.
+  k = 0;
+  loop(n,
+    j = (pos+k)&(n-1);
+    fl[k] = left[j]*win[k];
+    fr[k] = right[j]*win[k];
+    k += 1;
+  );
+  fft_real(fl,n);
+  fft_real(fr,n);
+  fft_permute(fl,half);
+  fft_permute(fr,half);
+  k = energy = 0;
+  loop(bins,
+    power[k] = bin_power(k);
+    energy += power[k];
+    k += 1;
+  );
+
+  // 2. No incorporar ventanas previas a la captura ni aprender silencio digital.
+  capturing && filled >= n && energy > 10^(-9) ? (
+    k = 0;
+    loop(bins,
+      learning[k] += power[k];
+      k += 1;
+    );
+    frames += 1;
+    n+(frames-1)*hop >= srate ? finish_capture();
+  );
+  profile_rate == srate && !capturing ? reduce_frame() : memcpy(filtered,power,bins);
+
+  // 3. La FFT real requiere 1/(2N) y la suma de cuatro Hann al cuadrado vale 1.5.
+  fft_ipermute(fl,half);
+  fft_ipermute(fr,half);
+  ifft_real(fl,n);
+  ifft_real(fr,n);
+  k = 0;
+  loop(n,
+    j = (pos+k)&(n-1);
+    out_l[j] += fl[k]*win[k]/(3*n);
+    out_r[j] += fr[k]*win[k]/(3*n);
+    k += 1;
+  );
+);
+
+@serialize
+// La dirección es fija porque REAPER puede restaurar el proyecto antes de ejecutar @init.
+file_var(0,profile_rate);
+file_var(0,duration);
+profile_rate > 0 ? file_mem(0,26624,1025);
+
+@slider
+pdc_delay = n;
+pdc_bot_ch = 0;
+pdc_top_ch = 2;
+// Solo la instancia a la que la acción envió el identificador consume el perfil temporal.
+slider7 > 0 && slider7 == gmem[0] ? (
+  i = 0;
+  loop(bins,
+    profile[i] = gmem[3+i];
+    i += 1;
+  );
+  profile_rate = gmem[1];
+  duration = gmem[2];
+  gmem[0] = slider7 = 0;
+  sliderchange(slider7);
+  capturing = frames = rejected = 0;
+  revision += 1;
+);
+
+@block
+// Aplicar órdenes de la interfaz en el hilo de audio, entre ventanas.
+request == 1 ? (
+  capturing = 1;
+  rejected = frames = filled = 0;
+  memset(learning,0,bins);
+) : request == 2 ? finish_capture() : request == 3 ? (
+  profile_rate = duration = rejected = capturing = frames = 0;
+  revision += 1;
+);
+request = 0;
+capturing && was_playing && !(play_state&1) ? finish_capture();
+was_playing = play_state&1;
+
+@sample
+dry_l = left[pos];
+dry_r = right[pos];
+left[pos] = spl0;
+right[pos] = spl1;
+// Fundido breve al comparar modos. El residuo resta señales con la misma latencia.
+mix_dry += fade*((slider6 != 0)-mix_dry);
+mix_wet += fade*((slider6 == 2 ? 0 : slider6 == 1 ? -1 : 1)-mix_wet);
+spl0 = mix_dry*dry_l+mix_wet*out_l[pos];
+spl1 = mix_dry*dry_r+mix_wet*out_r[pos];
+out_l[pos] = out_r[pos] = 0;
+pos = (pos+1)&(n-1);
+filled = min(n,filled+1);
+(tick += 1) >= hop ? (
+  tick = 0;
+  process_frame();
+);
+
+@gfx 820 550
+// Usa coordenadas lógicas para que los puntos coincidan con el ratón al redimensionar.
+function hit(x,y,w,h) (
+  !(help && y >= 90 && y < 344) && mx >= x && mx < x+w && my >= y && my < y+h;
+);
+
+// Descompone un color RGB de la paleta del panel.
+function ink(c) (
+  gfx_set(((c>>16)&255)/255,((c>>8)&255)/255,(c&255)/255,1);
+);
+
+// Alinea los textos dentro del área reservada.
+function label(x,y,w,h,str,font,c,align) (
+  ink(c);
+  gfx_setfont(font);
+  gfx_x = x;
+  gfx_y = y;
+  gfx_drawstr(str,align|4,x+w,y+h);
+);
+
+// Devuelve el flanco del clic, incluso si el usuario mantiene pulsado el botón.
+function button(x,y,w,h,str,selected) local(over) (
+  over = hit(x,y,w,h);
+  ink(selected ? accent : over ? 0x435362 : 0x2b3947);
+  gfx_rect(x,y,w,h);
+  label(x,y,w,h,str,2,selected ? bg : white,1);
+  over && pressed;
+);
+
+// Sincroniza los parámetros editables con la automatización de REAPER.
+function change(id,value) (
+  slider(id) != value ? (
+    slider(id) = value;
+    slider_automate(2^(id-1));
+  );
+);
+
+// El área de arrastre incluye todo el riel y la rueda permite el ajuste fino.
+function control(id,x,y,w,title,unit,lo,hi) local(v,endx,over) (
+  over = hit(x-4,y+21,w+8,23);
+  over && pressed ? drag = id;
+  drag == id ? change(id, floor(lo+(hi-lo)*min(1,max(0,(mx-x)/w))+0.5));
+  over && wheel ? change(id,min(hi,max(lo,slider(id)+sign(wheel))));
+  v = slider(id);
+  endx = x+w*(v-lo)/(hi-lo);
+  label(x,y,w,20,title,2,white,0);
+  sprintf(#value,"%d %s",v,unit);
+  label(x,y,w,20,#value,2,accent,2);
+  ink(0x41515f);
+  gfx_rect(x,y+31,w,4);
+  ink(accent);
+  gfx_rect(x,y+31,endx-x,4);
+  gfx_circle(endx,y+33,over || drag == id ? 7 : 5,1);
+);
+
+// Convierte potencia FFT en dBFS de pico para una senoide centrada en una banda.
+function graph_y(p) (
+  134 + min(180,max(0,-15*log10(max(10^(-18),4*p/(n*n)))));
+);
+
+// Une las bandas en escala logarítmica sin comprimir las frecuencias graves.
+function trace(data,c) local(k,x,y,px,py) (
+  ink(c);
+  k = 1;
+  px = 60;
+  py = graph_y(data[k]);
+  loop(half,
+    x = 60+100*curve_pos[k];
+    y = graph_y(data[k]);
+    k*srate/n <= 20000 ? gfx_line(px,py,x,y,1);
+    px = x;
+    py = y;
+    k += 1;
+  );
+);
+
+// Marca las frecuencias de referencia con sus divisiones verticales.
+function frequency(hz,str) local(x) (
+  x = 60+700*log(hz/25)/log(800);
+  ink(0x263543);
+  gfx_line(x,134,x,314);
+  label(x-26,316,52,20,str,1,muted,1);
+);
+
+bg = 0x111921;
+white = 0xeff4fa;
+muted = 0xaabac8;
+accent = 0x5be2c3;
+gold = 0xffbc62;
+blue = 0x89b6ff;
+gfx_setfont(1,"Segoe UI",14);
+gfx_setfont(2,"Segoe UI",16,'b');
+gfx_setfont(3,"Segoe UI",21,'b');
+gfx_setimgdim(0,820,550);
+gfx_dest = 0;
+ink(bg);
+gfx_rect(0,0,820,550);
+mx = mouse_x*820/max(1,gfx_w);
+my = mouse_y*550/max(1,gfx_h);
+pressed = (mouse_cap&1) && !held;
+held = mouse_cap&1;
+!held ? drag = 0;
+wheel = mouse_wheel;
+mouse_wheel = 0;
+revision != seen ? (
+  seen = revision;
+  sliderchange(-1);
+);
+
+// 1. Identificación, captura y estado de la huella activa.
+ink(accent);
+jg = 0;
+loop(7,
+  bar = 3+10*abs(sin(jg*1.3));
+  gfx_rect(22+5*jg,25-bar,3,2*bar);
+  jg += 1;
+);
+label(68,7,305,36,"Reducción de ruido",3,white,0);
+button(766,10,34,29,"?",help) ? help = !help;
+armed = capturing || request == 1;
+button(20,53,200,34,armed ? "Terminar captura" : "Capturar impresión",1) ? (
+  request = armed ? 2 : 1;
+);
+button(228,53,84,34,"Borrar",0) ? request = 3;
+armed ? (
+  sprintf(#status,"Capturando…  %.2f / 1 s    ·    Reproduce solo el fondo.",frames*hop/srate);
+) : rejected ? strcpy(#status,"Captura muy corta. Reproduce al menos 0.25 s de ruido.") :
+profile_rate && profile_rate != srate ? strcpy(#status,"Cambió la frecuencia de muestreo. Vuelve a capturar.") :
+profile_rate ? sprintf(#status,"Impresión lista    ·    %.2f s    /    %d Hz",duration,profile_rate) :
+strcpy(#status,"Sin impresión. Captura un segundo de ambiente sin voz.");
+label(328,53,474,34,#status,2,capturing || rejected || profile_rate != srate ? gold : accent,0);
+
+// 2. Comparación de espectros y curva de reducción editable por frecuencia.
+ink(0x0b1118);
+gfx_rect(20,99,780,244);
+label(34,102,90,22,"Entrada",1,muted,0);
+label(116,102,110,22,"Impresión",1,gold,0);
+label(212,102,108,22,"Procesado",1,accent,0);
+label(315,102,245,22,"Curva de reducción (%)",1,blue,0);
+button(648,101,144,25,"Restaurar curva",0) ? (
+  jg = 8;
+  loop(8,change(jg,100); jg += 1;);
+);
+jg = 0;
+loop(7,
+  gy = 134+30*jg;
+  ink(0x263543);
+  gfx_line(60,gy,760,gy);
+  sprintf(#tick,"%d",-20*jg);
+  label(20,gy-10,34,20,#tick,1,muted,2);
+  jg += 1;
+);
+frequency(25,"25 Hz");
+frequency(50,"50");
+frequency(100,"100");
+frequency(200,"200");
+frequency(500,"500");
+frequency(1000,"1 k");
+frequency(2000,"2 k");
+frequency(5000,"5 k");
+frequency(10000,"10 k");
+frequency(20000,"20 k");
+trace(power,muted);
+trace(filtered,accent);
+profile_rate == srate ? trace(profile,gold);
+label(768,124,32,20,"100",1,blue,0);
+label(768,214,32,20,"50",1,blue,0);
+label(768,304,32,20,"0",1,blue,0);
+jg = 0;
+loop(8,
+  gx = 60+100*jg;
+  gy = 314-1.8*slider(8+jg);
+  pressed && hit(gx-10,gy-9,20,18) ? drag = 8+jg;
+  drag == 8+jg ? (
+    change(drag,min(100,max(0,floor((314-my)/1.8+0.5))));
+    gy = 314-1.8*slider(drag);
+    sprintf(#detail,"%d Hz   /   %d %%",25*800^(jg/7),slider(drag));
+    label(495,102,144,22,#detail,1,blue,2);
+  );
+  ink(blue);
+  jg > 0 ? gfx_line(gx-100,prev_y,gx,gy,1);
+  gfx_circle(gx,gy,5,1);
+  prev_y = gy;
+  jg += 1;
+);
+
+// 3. Parámetros principales, detección y escucha A/B.
+control(1,28,352,363,"Reducción de ruido","%",0,100);
+control(2,429,352,363,"Reducir en","dB",0,48);
+control(3,28,410,230,"Sensibilidad","dB",-6,18);
+control(4,295,410,230,"Transición","dB",1,24);
+control(5,562,410,230,"Suavizado","ms",0,250);
+label(20,471,90,34,"Escuchar",2,white,0);
+button(110,471,155,34,"Procesado",slider6 == 0) ? change(6,0);
+button(269,471,155,34,"Solo ruido",slider6 == 1) ? change(6,1);
+button(428,471,155,34,"Original",slider6 == 2) ? change(6,2);
+sprintf(#fft,"FFT 2048    /    %.1f ms",1000*n/srate);
+label(600,471,198,34,#fft,1,muted,2);
+label(20,512,780,27,slider6 == 1 ?
+  "Escuchas lo eliminado. Si oyes palabras, baja la sensibilidad. Vuelve a Procesado antes de exportar." :
+  "Arrastra los puntos azules hacia abajo para proteger frecuencias. Usa Solo ruido para comprobar el ajuste.",1,
+  slider6 == 1 ? gold : muted,0);
+help ? (
+  ink(0x1c2a37);
+  gfx_rect(20,99,780,244);
+  label(42,111,730,30,"Cómo limpiar una voz",3,accent,0);
+  label(42,150,730,24,"1. Busca un tramo sin voz. Pulsa Capturar impresión y reproduce un segundo de ambiente.",2,white,0);
+  label(42,179,730,24,"2. Ajusta la reducción. Reducir en fija el máximo en dB; el porcentaje decide cuánto aplicar.",2,white,0);
+  label(42,208,730,24,"3. Una sensibilidad alta quita más. Aumenta la transición o el suavizado si suena metálico.",2,white,0);
+  label(42,237,730,24,"4. Compara Original y Procesado. La impresión se guarda con el proyecto.",2,white,0);
+  label(42,277,730,23,"Idea y desarrollo: Jean Paul Luna Flores   ·   OpenCode / GPT-6.3 Astra",1,muted,0);
+  label(42,305,730,23,"Pulsa ? para volver al espectro.",1,blue,0);
+);
+gfx_dest = -1;
+gfx_x = gfx_y = 0;
+gfx_blit(0,1,0,0,0,820,550,0,0,gfx_w,gfx_h);
